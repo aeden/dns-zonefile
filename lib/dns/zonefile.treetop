@@ -636,11 +636,26 @@ grammar Zonefile
   end
   
   rule txt_data
-    txt_string (space txt_data)* {
+    !generic_data_token txt_strings {
       def to_s
         text_value
       end
     }
+  end
+
+  rule txt_strings
+    txt_string (space txt_strings)* {
+      def to_s
+        text_value
+      end
+    }
+  end
+
+  # RFC 3597, section 5: the token \# at the start of the data shows that the
+  # data is in the generic format. The parser does not support this format, thus
+  # it must not read the data as text.
+  rule generic_data_token
+    '\\\\#(?![^\s"();])'r
   end
 
   # RFC 1035, section 3.3: a character-string has a maximum of 255 octets.

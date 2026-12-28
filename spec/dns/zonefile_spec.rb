@@ -810,6 +810,24 @@ RSpec.describe "DNS::Zonefile" do
       end
     end
 
+    # RFC 3597, section 5: the token \# at the start of the data shows that the
+    # data is in the generic format. The parser does not support this format.
+    describe "generic data" do
+      %w[TXT SPF].each do |type|
+        ['\# 4 03616263', '(\# 4 03616263)', '( \# 4 03616263 )', "\\#\t4 03616263", '\# 0', '\#'].each do |rdata|
+          it "should reject #{rdata.inspect} in #{type} data" do
+            expect { data_for(rdata, type: type) }.to raise_error(DNS::Zonefile::ParsingError)
+          end
+        end
+      end
+
+      ['\#a', 'a\#', 'a \# 4', '"\#" 4', '# 4'].each do |rdata|
+        it "should accept #{rdata.inspect} as text" do
+          expect(data_for(rdata)).to eq(rdata)
+        end
+      end
+    end
+
     describe "a backslash before a line break" do
       {"LF" => "\n", "CRLF" => "\r\n"}.each do |name, line_break|
         rdata = "\"abc\\#{line_break}def\""
