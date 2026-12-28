@@ -810,6 +810,53 @@ RSpec.describe "DNS::Zonefile" do
       end
     end
 
+    describe "a backslash before a line break" do
+      {"LF" => "\n", "CRLF" => "\r\n"}.each do |name, line_break|
+        rdata = "\"abc\\#{line_break}def\""
+
+        it "should be accepted in quoted TXT data with #{name}" do
+          expect(data_for(rdata)).to eq(rdata)
+        end
+
+        it "should be accepted in quoted SPF data with #{name}" do
+          expect(data_for(rdata, type: "SPF")).to eq(rdata)
+        end
+
+        it "should be accepted in a quoted CAA value with #{name}" do
+          zone = DNS::Zonefile.load(zone_with("0 issue #{rdata}", type: "CAA").force_encoding(Encoding::UTF_8))
+          expect(zone.records_of(DNS::Zonefile::CAA).first.value).to eq(rdata)
+          expect(zone.records_of(DNS::Zonefile::A).map(&:host)).to eq(["b.example.com."])
+        end
+
+        it "should be rejected in unquoted data with #{name}" do
+          expect { data_for("abc\\#{line_break}def") }.to raise_error(DNS::Zonefile::ParsingError)
+        end
+      end
+    end
+
+    # Each terminal match copies the remaining input. If the input is not pure
+    # ASCII, one match for each character makes the parser very slow.
+    describe "number of terminal matches" do
+      def terminal_matches_for(rdata)
+        count = 0
+        allow_any_instance_of(ZonefileParser).to receive(:has_terminal?).and_wrap_original do |original, *args|
+          count += 1
+          original.call(*args)
+        end
+        data_for(rdata)
+        count
+      end
+
+      {"unquoted" => "", "quoted" => '"'}.each do |name, quote|
+        it "should not increase with the length of #{name} data" do
+          short = terminal_matches_for("#{quote}#{"a" * 10}#{quote}")
+          long = terminal_matches_for("#{quote}#{"a" * 250}#{quote}")
+          expect(short).to be > 0
+          expect(long).to eq(short)
+        end
+      end
+    end
+
     it "should reject an incorrect decimal escape" do
       ['a\256b', 'a\999b', 'a\1b', '"a\256b"', '"a\1b"'].each do |rdata|
         expect { data_for(rdata) }.to raise_error(DNS::Zonefile::ParsingError)
