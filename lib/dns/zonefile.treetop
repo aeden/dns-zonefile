@@ -139,8 +139,8 @@ grammar Zonefile
 
   rule caa_record
     (
-      host space ms_age ttl klass "CAA" space flags:integer space tag:unquoted_string space value:caa_value /
-      host space ms_age klass ttl "CAA" space flags:integer space tag:unquoted_string space value:caa_value
+      host space ms_age ttl klass "CAA" space flags:integer space tag:caa_tag space value:caa_value /
+      host space ms_age klass ttl "CAA" space flags:integer space tag:caa_tag space value:caa_value
     ) {
       def to_s
         "#{host} #{ttl} #{klass} CAA #{flags} #{tag} #{value}"
@@ -148,6 +148,14 @@ grammar Zonefile
 
       def record_type
         "CAA"
+      end
+    }
+  end
+
+  rule caa_tag
+    [a-zA-Z0-9=_.\-@:~]+ {
+      def to_s
+        text_value
       end
     }
   end
@@ -635,8 +643,19 @@ grammar Zonefile
     }
   end
 
+  # RFC 1035, section 3.3: a character-string has a maximum of 255 octets.
+  # This limit is not in the string rules, because it does not apply to a CAA
+  # value (RFC 8659, section 4.1.1).
   rule txt_string
-    (quoted_string / unquoted_string) {
+    string:(quoted_string / unquoted_string) &{ |s|
+      octets = ::DNS::Zonefile.character_string_octets(s[0].text_value)
+      if octets > 255
+        line = input.line_of(s[0].interval.begin)
+        raise ::DNS::Zonefile::ParsingError,
+          "Character-string at line #{line} has #{octets} octets, but the maximum is 255"
+      end
+      true
+    } {
       def to_s
         text_value
       end
@@ -644,19 +663,27 @@ grammar Zonefile
   end
 
   rule quoted_string
-    ( '"' ( '\"' / [^"] )* '"') {
+    ( '"' ( escape / [^"\\] )* '"') {
       def to_s
         text_value
       end
     }
   end
 
+  # RFC 1035, section 5.1: a contiguous set of characters without interior
+  # spaces. The characters that are special in a zone file must have an escape.
   rule unquoted_string
-    '[a-zA-Z0-9=_\.\-\@\:\~]+'r {
+    ( escape / [^\s"();\\] )+ {
       def to_s
         text_value
       end
     }
+  end
+
+  # RFC 1035, section 5.1: \DDD is the octet with that decimal value, and \X is
+  # the character X, where X is not a digit.
+  rule escape
+    "\\" ( [01] [0-9] [0-9] / "2" [0-4] [0-9] / "25" [0-5] / [^0-9\r\n] )
   end
 
 end
