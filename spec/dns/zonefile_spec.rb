@@ -731,4 +731,211 @@ RSpec.describe "DNS::Zonefile" do
       expect(a_record.host).to eq("example.com.")
     end
   end
+
+  # RFC 1035, sections 3.3 and 5.1. See issue #28.
+  describe "parsing character-strings" do
+    def zone_with(rdata, type: "TXT")
+      <<~ZONE.b + "a IN #{type} ".b + rdata.b + "\nb IN A 10.0.0.1\n".b
+        $ORIGIN example.com.
+        $TTL 1h
+        @ IN SOA ns.example.com. admin.example.com. ( 1 1d 1d 4w 1h )
+      ZONE
+    end
+
+    def data_for(rdata, type: "TXT", encoding: Encoding::UTF_8)
+      zone = DNS::Zonefile.load(zone_with(rdata, type: type).force_encoding(encoding))
+      # The record that follows must stay a separate record.
+      expect(zone.records_of(DNS::Zonefile::A).map(&:host)).to eq(["b.example.com."])
+      zone.records_of(DNS::Zonefile.const_get(type)).first.data
+    end
+
+    describe "unquoted" do
+      ((33..126).map(&:chr) - ['"', "(", ")", ";", "\\"]).each do |char|
+        it "should accept #{char} at each position" do
+          expect(data_for("#{char}x#{char}y#{char}")).to eq("#{char}x#{char}y#{char}")
+        end
+      end
+
+      {
+        "an escaped semicolon" => 'a\;b',
+        "an escaped quote" => 'a\"b',
+        "an escaped backslash" => 'a\\\\b',
+        "escaped parentheses" => 'a\(b\)',
+        "an escaped space" => 'a\ b',
+        "a decimal escape" => 'a\200b',
+        "UTF-8 text" => "café",
+        "more than one string" => 'a/b+c {d} "e f" g!'
+      }.each do |name, rdata|
+        it "should accept #{name}" do
+          expect(data_for(rdata)).to eq(rdata)
+        end
+      end
+
+      it "should accept octets that are not ASCII in a binary string" do
+        expect(data_for("a\xFFb", encoding: Encoding::BINARY)).to eq("a\xFFb".b)
+      end
+
+      it "should end the string at a comment" do
+        expect(data_for("a/b;comment")).to eq("a/b")
+        expect(data_for("a/b ; comment")).to eq("a/b")
+      end
+
+      it "should accept a string in parentheses" do
+        expect(data_for("(a/b)")).to eq("a/b")
+      end
+
+      it "should accept special characters in SPF data" do
+        expect(data_for("v=spf1 ip4:10.0.0.0/8 +mx ?all", type: "SPF")).to eq("v=spf1 ip4:10.0.0.0/8 +mx ?all")
+      end
+
+      it "should reject special characters that have no escape" do
+        ['a"b', "a(b", "a)b"].each do |rdata|
+          expect { data_for(rdata) }.to raise_error(DNS::Zonefile::ParsingError)
+        end
+      end
+    end
+
+    describe "quoted" do
+      it "should accept special characters" do
+        expect(data_for('"a!{}|;()b"')).to eq('"a!{}|;()b"')
+      end
+
+      it "should accept an empty string" do
+        expect(data_for('""')).to eq('""')
+      end
+
+      it "should accept an escaped backslash before the closing quote" do
+        expect(data_for('"a\\\\"')).to eq('"a\\\\"')
+        expect(data_for('"a\\\\" "b"')).to eq('"a\\\\" "b"')
+      end
+    end
+
+    # RFC 3597, section 5: the token \# at the start of the data shows that the
+    # data is in the generic format. The parser does not support this format.
+    describe "generic data" do
+      %w[TXT SPF].each do |type|
+        ['\# 4 03616263', '(\# 4 03616263)', '( \# 4 03616263 )', "\\#\t4 03616263", '\# 0', '\#'].each do |rdata|
+          it "should reject #{rdata.inspect} in #{type} data" do
+            expect { data_for(rdata, type: type) }.to raise_error(DNS::Zonefile::ParsingError)
+          end
+        end
+      end
+
+      ['\#a', 'a\#', 'a \# 4', '"\#" 4', '# 4'].each do |rdata|
+        it "should accept #{rdata.inspect} as text" do
+          expect(data_for(rdata)).to eq(rdata)
+        end
+      end
+    end
+
+    describe "a backslash before a line break" do
+      {"LF" => "\n", "CRLF" => "\r\n"}.each do |name, line_break|
+        rdata = "\"abc\\#{line_break}def\""
+
+        it "should be accepted in quoted TXT data with #{name}" do
+          expect(data_for(rdata)).to eq(rdata)
+        end
+
+        it "should be accepted in quoted SPF data with #{name}" do
+          expect(data_for(rdata, type: "SPF")).to eq(rdata)
+        end
+
+        it "should be accepted in a quoted CAA value with #{name}" do
+          zone = DNS::Zonefile.load(zone_with("0 issue #{rdata}", type: "CAA").force_encoding(Encoding::UTF_8))
+          expect(zone.records_of(DNS::Zonefile::CAA).first.value).to eq(rdata)
+          expect(zone.records_of(DNS::Zonefile::A).map(&:host)).to eq(["b.example.com."])
+        end
+
+        it "should be rejected in unquoted data with #{name}" do
+          expect { data_for("abc\\#{line_break}def") }.to raise_error(DNS::Zonefile::ParsingError)
+        end
+      end
+    end
+
+    # Each terminal match copies the remaining input. If the input is not pure
+    # ASCII, one match for each character makes the parser very slow.
+    describe "number of terminal matches" do
+      def terminal_matches_for(rdata)
+        count = 0
+        allow_any_instance_of(ZonefileParser).to receive(:has_terminal?).and_wrap_original do |original, *args|
+          count += 1
+          original.call(*args)
+        end
+        data_for(rdata)
+        count
+      end
+
+      {"unquoted" => "", "quoted" => '"'}.each do |name, quote|
+        it "should not increase with the length of #{name} data" do
+          short = terminal_matches_for("#{quote}#{"a" * 10}#{quote}")
+          long = terminal_matches_for("#{quote}#{"a" * 250}#{quote}")
+          expect(short).to be > 0
+          expect(long).to eq(short)
+        end
+      end
+    end
+
+    it "should reject an incorrect decimal escape" do
+      ['a\256b', 'a\999b', 'a\1b', '"a\256b"', '"a\1b"'].each do |rdata|
+        expect { data_for(rdata) }.to raise_error(DNS::Zonefile::ParsingError)
+      end
+    end
+
+    describe "length" do
+      {
+        "unquoted" => ["", ""],
+        "quoted" => ['"', '"']
+      }.each do |name, (open, close)|
+        it "should accept 255 octets in #{name} data" do
+          rdata = "#{open}#{"a" * 255}#{close}"
+          expect(data_for(rdata)).to eq(rdata)
+        end
+
+        it "should reject 256 octets in #{name} data" do
+          expect { data_for("#{open}#{"a" * 256}#{close}") }
+            .to raise_error(DNS::Zonefile::ParsingError, /line 4.*256 octets.*255/)
+        end
+
+        it "should count an escape as one octet in #{name} data" do
+          rdata = "#{open}#{'\200' * 200}#{'\;' * 55}#{close}"
+          expect(data_for(rdata)).to eq(rdata)
+          expect { data_for("#{open}#{'\200' * 256}#{close}") }.to raise_error(DNS::Zonefile::ParsingError)
+        end
+
+        it "should count octets and not characters in #{name} data" do
+          expect { data_for("#{open}#{"é" * 128}#{close}") }.to raise_error(DNS::Zonefile::ParsingError)
+        end
+      end
+
+      it "should apply the limit to each string and not to the record" do
+        rdata = "\"#{"a" * 255}\" \"#{"b" * 255}\""
+        expect(data_for(rdata)).to eq(rdata)
+      end
+
+      it "should reject a long string that is not the first string" do
+        expect { data_for("\"a\" \"#{"b" * 256}\"") }.to raise_error(DNS::Zonefile::ParsingError)
+      end
+
+      it "should apply the limit to SPF data" do
+        expect { data_for("\"#{"a" * 256}\"", type: "SPF") }.to raise_error(DNS::Zonefile::ParsingError)
+      end
+    end
+
+    # RFC 8659, section 4.1.1. The 255-octet limit does not apply to a CAA value.
+    describe "in a CAA value" do
+      def caa_value_for(value)
+        DNS::Zonefile.load(zone_with("0 issue #{value}", type: "CAA").force_encoding("UTF-8"))
+          .records_of(DNS::Zonefile::CAA).first.value
+      end
+
+      it "should accept unquoted special characters" do
+        expect(caa_value_for("https://ca.example/?a=b")).to eq("https://ca.example/?a=b")
+      end
+
+      it "should accept more than 255 octets" do
+        value = "\"#{"a" * 300}\""
+        expect(caa_value_for(value)).to eq(value)
+      end
+    end
+  end
 end

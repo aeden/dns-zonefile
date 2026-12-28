@@ -15,6 +15,12 @@ module DNS
       def load(zone_string, alternate_origin = nil)
         Zone.new(parse(zone_string).entries, alternate_origin)
       end
+
+      # Count the octets that a character-string in zone file format has on the
+      # wire. The quotes are not data, and each escape is one octet.
+      def character_string_octets(text)
+        text.b.scan(/\\(?:\d{3}|.)|[^"]/mn).size
+      end
     end
 
     class ParsingError < RuntimeError; end
